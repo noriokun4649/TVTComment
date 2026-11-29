@@ -16,9 +16,14 @@ namespace TVTComment.Model.NichanUtils
             this.repository = repository;
         }
 
-        public async IAsyncEnumerable<string> Get(ChannelInfo channel, DateTimeOffset time, [EnumeratorCancellation] CancellationToken cancellationToken)
+        public IAsyncEnumerable<string> Get(ChannelInfo channel, DateTimeOffset time, CancellationToken cancellationToken)
+            => Get(channel, time, time + getTimeSpan, cancellationToken);
+
+        public async IAsyncEnumerable<string> Get(ChannelInfo channel, DateTimeOffset startTime, DateTimeOffset endTime,
+            [EnumeratorCancellation] CancellationToken cancellationToken, bool boardOnly = false)
         {
             IEnumerable<MatchingThread> matchingThreads = threadResolver.Resolve(channel, false) ?? Enumerable.Empty<MatchingThread>();
+            var pastThreadListerCache = boardOnly ? boardListers : allListers;
 
             foreach (var thread in matchingThreads)
             {
@@ -34,8 +39,7 @@ namespace TVTComment.Model.NichanUtils
                     pastThreadListerCache.Add(key, threadLister);
                 }
 
-                DateTimeOffset startTime = time;
-                var threads = threadLister.GetBetween(startTime, startTime + getTimeSpan, keywords, cancellationToken);
+                var threads = threadLister.GetBetween(startTime, endTime, keywords, cancellationToken, boardOnly);
                 await foreach (var x in threads)
                 {
                     yield return x.Uri.ToString();
@@ -47,6 +51,7 @@ namespace TVTComment.Model.NichanUtils
         private readonly TimeSpan getTimeSpan;
         private readonly TimeSpan backTime;
         private readonly Nichan.PastThreadRepository repository;
-        private readonly Dictionary<string, Nichan.PastThreadLister> pastThreadListerCache = new Dictionary<string, Nichan.PastThreadLister>();
+        private readonly Dictionary<string, Nichan.PastThreadLister> allListers = new();
+        private readonly Dictionary<string, Nichan.PastThreadLister> boardListers = new();
     }
 }

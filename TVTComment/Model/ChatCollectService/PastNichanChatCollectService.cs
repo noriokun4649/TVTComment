@@ -10,6 +10,7 @@ namespace TVTComment.Model.ChatCollectService
 {
     sealed class PastNichanChatCollectService : IChatCollectService
     {
+        private const int MaxRetries = 3;
         public string Name => "2ch過去ログ";
         public ChatCollectServiceEntry.IChatCollectServiceEntry ServiceEntry { get; }
         public bool CanPost => false;
@@ -21,12 +22,15 @@ namespace TVTComment.Model.ChatCollectService
         private readonly ReplayCursor cursor = new ReplayCursor();
         private CancellationTokenSource cancellation;
         private Task worker = Task.CompletedTask;
+        private Task boardWorker = Task.CompletedTask;
         private Task cleanupTask = Task.CompletedTask;
         private List<Nichan.Thread> threads = new List<Nichan.Thread>();
+        private readonly Dictionary<string, (Nichan.Thread Thread, DateTime ShownUntil, DateTime MatchedUntil)> playback = new();
         private ChannelInfo channel;
-        private DateTime loadedUntil, retryAt;
-        private int generation;
+        private DateTime loadedUntil, retryAt, nextBoardTime;
+        private int generation, retryCount;
         private bool loaded, disposed;
+        private bool aggregateUnavailable;
         private string status = "再生時刻待ち";
 
         public PastNichanChatCollectService(
@@ -44,7 +48,8 @@ namespace TVTComment.Model.ChatCollectService
         public string GetInformationText()
         {
             lock (sync)
-                return status + "\n" + string.Join("\n", threads.Select(x => $"{x.Title} ({x.ResCount}) {x.Uri}"));
+                return status + (aggregateUnavailable ? "\nkako.5ch.ioにアクセスできません。一部のスレが見つからない可能性があります。" : "")
+                    + "\n" + string.Join("\n", threads.Select(x => $"{x.Title} ({x.ResCount}) {x.Uri}"));
         }
         public IEnumerable<Chat> GetChats(ChannelInfo channel, EventInfo _, DateTime time) => GetChats(channel, time);
         public IEnumerable<Chat> GetChats(ChannelInfo channel, DateTime time)
@@ -59,26 +64,34 @@ namespace TVTComment.Model.ChatCollectService
                 {
                     generation++;
                     threads = new List<Nichan.Thread>();
+                    playback.Clear();
                     loaded = false;
+                    aggregateUnavailable = false;
+                    retryCount = 0;
                     loadedUntil = retryAt = DateTime.MinValue;
-                    StartQuery(channel, time);
+                    nextBoardTime = time;
+                    RenewCancellation();
+                    worker = StartQuery(channel, time, time + interval);
                 }
                 else if (worker.IsCompleted && (loadedUntil == DateTime.MinValue || time >= loadedUntil - TimeSpan.FromSeconds(3)) && DateTime.UtcNow >= retryAt)
                 {
                     // 取得が遅れた場合も、未検索の時間帯を飛ばさず続きから検索
                     var nextTime = loaded ? (time < loadedUntil ? time : loadedUntil) : cursor.DisplayedUntil.AddSeconds(1);
-                    StartQuery(channel, nextTime);
+                    var endTime = (repository.AggregateLookupStarted ? time : nextTime) + interval;
+                    worker = StartQuery(channel, nextTime, endTime);
+                }
+                else if (repository.AggregateLookupStarted && (!worker.IsCompleted || (retryCount > 0 && retryAt != DateTime.MaxValue))
+                    && boardWorker.IsCompleted && time >= nextBoardTime - TimeSpan.FromSeconds(3))
+                {
+                    boardWorker = StartQuery(channel, nextBoardTime, nextBoardTime + interval, boardOnly: true);
+                    nextBoardTime += interval;
                 }
                 this.channel = channel;
-                if (!loaded)
+                if (time <= cursor.DisplayedUntil)
                     return Array.Empty<Chat>();
-                // 次の一覧の取得中に表示済み位置だけを先へ進めると、遅れて判明した次スレのレスを失う
                 var displayUntil = time < loadedUntil ? time : loadedUntil;
-                if (displayUntil <= cursor.DisplayedUntil)
-                    return Array.Empty<Chat>();
                 var result = new List<Chat>();
-                foreach (var res in threads.SelectMany(t => t.Res).Where(r => r.Date.HasValue && r.Number <= 1000 && r.Text != null
-                    && cursor.DisplayedUntil < r.Date.Value && r.Date.Value <= displayUntil).OrderBy(r => r.Date))
+                foreach (var res in GetReplies(time, displayUntil).OrderBy(r => r.Date))
                 {
                     var body = new XElement(res.Text);
                     // DTDなしの解析でbrの子となった本文を保持するための内側からの改行変換
@@ -93,32 +106,60 @@ namespace TVTComment.Model.ChatCollectService
                 return result;
             }
         }
-        private void StartQuery(ChannelInfo channel, DateTime time)
+        private IEnumerable<Nichan.Res> GetReplies(DateTime time, DateTime confirmedUntil)
+        {
+            foreach (var (key, (thread, shownUntil, matchedUntil)) in playback.ToArray())
+            {
+                // 次の通常検索で見つからなくなったスレは、前の検索区間の末尾までの表示
+                bool superseded = matchedUntil < loadedUntil;
+                var until = superseded && matchedUntil < time ? matchedUntil : time;
+                if (shownUntil < until)
+                {
+                    foreach (var res in thread.Res.Where(r => r.Number <= 1000 && r.Text != null && shownUntil < r.Date && r.Date <= until))
+                        yield return res;
+                    playback[key] = (thread, until, matchedUntil);
+                }
+                if (superseded && matchedUntil <= confirmedUntil && shownUntil <= confirmedUntil)
+                    playback.Remove(key);
+            }
+        }
+        private void RenewCancellation()
         {
             var previous = cancellation;
-            cleanupTask = Task.WhenAll(cleanupTask, worker, previous?.CancelAsync() ?? Task.CompletedTask)
+            cleanupTask = Task.WhenAll(cleanupTask, worker, boardWorker, previous?.CancelAsync() ?? Task.CompletedTask)
                 .ContinueWith(t =>
                 {
                     _ = t.Exception;
                     previous?.Dispose();
                 }, TaskScheduler.Default);
             cancellation = new CancellationTokenSource();
+        }
+        private Task StartQuery(ChannelInfo channel, DateTime time, DateTime endTime, bool boardOnly = false)
+        {
             var token = cancellation.Token;
             int version = generation;
-            status = "過去ログを取得中…";
-            worker = Task.Run(async () =>
+            if (!boardOnly)
+                status = "過去ログを取得中…";
+            return Task.Run(async () =>
             {
                 bool entered = false;
                 try
                 {
-                    await queryLock.WaitAsync(token).ConfigureAwait(false);
-                    entered = true;
-                    repository.ResetError();
-                    var urls = await selector.Get(channel, new DateTimeOffset(time, TimeSpan.FromHours(9)), token).ToListAsync(token).ConfigureAwait(false);
+                    if (!boardOnly)
+                    {
+                        await queryLock.WaitAsync(token).ConfigureAwait(false);
+                        entered = true;
+                        repository.ResetError();
+                    }
+                    var at = new DateTimeOffset(time, TimeSpan.FromHours(9));
+                    var selected = selector is NichanUtils.AutoPastNichanThreadSelector automatic
+                        ? automatic.Get(channel, at, new DateTimeOffset(endTime, at.Offset), token, boardOnly)
+                        : selector.Get(channel, at, token);
+                    var urls = await selected.ToListAsync(token).ConfigureAwait(false);
                     var result = new List<Nichan.Thread>();
                     foreach (var url in urls.DistinctBy(x => Nichan.ThreadAddress.Parse(x).Identity))
                     {
-                        var thread = await repository.GetAsync(url, token).ConfigureAwait(false);
+                        var thread = await repository.GetAsync(url, token, !boardOnly).ConfigureAwait(false);
                         if (thread != null)
                             result.Add(thread);
                     }
@@ -127,10 +168,29 @@ namespace TVTComment.Model.ChatCollectService
                     {
                         if (version != generation || disposed)
                             return;
+                        foreach (var thread in result)
+                        {
+                            var key = Nichan.ThreadAddress.Parse(thread.Uri.AbsoluteUri).Identity;
+                            if (!playback.TryGetValue(key, out var old))
+                                playback[key] = (thread, cursor.DisplayedUntil, endTime);
+                            else if (old.MatchedUntil <= endTime)
+                                playback[key] = (thread, old.ShownUntil, endTime);
+                        }
+                        if (boardOnly)
+                            return;
+                        if (nextBoardTime < endTime)
+                            nextBoardTime = endTime;
+                        if (result.Count == 0 && repository.AggregateIndexUnavailable)
+                        {
+                            RetryLater();
+                            return;
+                        }
                         threads = result;
                         loaded = true;
-                        loadedUntil = time + interval;
+                        loadedUntil = endTime;
                         status = repository.LastError ?? (result.Count == 0 ? "対象の過去ログがありません" : "取得済");
+                        aggregateUnavailable = repository.AggregateIndexUnavailable;
+                        retryCount = 0;
                         retryAt = DateTime.UtcNow.AddSeconds(1);
                     }
                 }
@@ -139,11 +199,8 @@ namespace TVTComment.Model.ChatCollectService
                 catch (Exception)
                 {
                     lock (sync)
-                        if (version == generation && !disposed)
-                        {
-                            status = "過去ログを取得できませんでした。30秒後に再試行します。";
-                            retryAt = DateTime.UtcNow.AddSeconds(30);
-                        }
+                        if (!boardOnly && version == generation && !disposed)
+                            RetryLater();
                 }
                 finally
                 {
@@ -151,6 +208,19 @@ namespace TVTComment.Model.ChatCollectService
                         queryLock.Release();
                 }
             });
+        }
+        private void RetryLater()
+        {
+            aggregateUnavailable = repository.AggregateIndexUnavailable;
+            if (retryCount >= MaxRetries)
+            {
+                status = $"過去ログを取得できませんでした。{MaxRetries}回の自動再試行を終了しました。シークまたはチャンネル変更で再開します。";
+                retryAt = DateTime.MaxValue;
+                return;
+            }
+            retryCount++;
+            status = $"過去ログを取得できませんでした。30秒後に再試行します（{retryCount}/{MaxRetries}回目）。";
+            retryAt = DateTime.UtcNow.AddSeconds(30);
         }
         public Task PostChat(BasicChatPostObject post) => throw new NotSupportedException();
         public void Dispose()
@@ -162,7 +232,7 @@ namespace TVTComment.Model.ChatCollectService
                 disposed = true;
                 generation++;
                 var previous = cancellation;
-                _ = Task.WhenAll(cleanupTask, worker, previous?.CancelAsync() ?? Task.CompletedTask)
+                _ = Task.WhenAll(cleanupTask, worker, boardWorker, previous?.CancelAsync() ?? Task.CompletedTask)
                     .ContinueWith(t =>
                     {
                         _ = t.Exception;
