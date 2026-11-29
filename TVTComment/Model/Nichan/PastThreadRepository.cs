@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reactive.Disposables;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -16,8 +17,13 @@ namespace Nichan
         private const string UnavailableError = "取得できない過去ログがあります。";
         private readonly HttpClient client;
         private readonly SemaphoreSlim gate = new SemaphoreSlim(MaxConcurrentLoads);
+        // 集約先の本文が応答しない場合も板側に残す取得枠
+        private readonly SemaphoreSlim aggregateGate = new SemaphoreSlim(MaxConcurrentLoads - 1);
         private readonly Dictionary<string, (Thread Thread, DateTime Expires, string Error)> cache = new Dictionary<string, (Thread, DateTime, string)>();
         private string lastError;
+        public volatile bool AggregateLookupStarted;
+        public readonly HashSet<Uri> FailedIndexes = new();
+        public bool AggregateIndexUnavailable => FailedIndexes.Count != 0;
         public string LastError
         {
             get
@@ -28,6 +34,8 @@ namespace Nichan
         }
         public void ResetError()
         {
+            AggregateLookupStarted = false;
+            FailedIndexes.Clear();
             lock (cache)
                 lastError = null;
         }
@@ -46,17 +54,29 @@ namespace Nichan
                 client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", userAgent);
             }
         }
-        public async Task<Thread> GetAsync(string url, CancellationToken token)
+        public async Task<Thread> GetAsync(string url, CancellationToken token, bool reportErrors = true)
         {
             var address = ThreadAddress.Parse(url);
+            var source = address.ThreadUri.AbsoluteUri;
+            bool aggregate = address.BoardUri.Host.Equals("kako.5ch.io", StringComparison.OrdinalIgnoreCase);
+            token.ThrowIfCancellationRequested();
+            lock (cache)
+                if (cache.TryGetValue(address.Identity, out var available) && DateTime.UtcNow < available.Expires)
+                    return available.Thread;
+            if (aggregate)
+                await aggregateGate.WaitAsync(token).ConfigureAwait(false);
+            using var aggregateSlot = aggregate ? Disposable.Create(() => aggregateGate.Release()) : null;
             await gate.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 lock (cache)
                 {
-                    if (cache.TryGetValue(address.Identity, out var cached) && DateTime.UtcNow < cached.Expires)
+                    var now = DateTime.UtcNow;
+                    if ((cache.TryGetValue(address.Identity, out var cached) && now < cached.Expires)
+                        || (cache.TryGetValue(source, out cached) && now < cached.Expires))
                     {
-                        RecordError(cached.Error);
+                        if (reportErrors)
+                            RecordError(cached.Error);
                         return cached.Thread;
                     }
                 }
@@ -65,14 +85,13 @@ namespace Nichan
                 bool archived = false;
                 var attempts = new List<(Uri Uri, bool Html, bool Archive)>();
                 var htmlUri = new Uri(address.ThreadUri.AbsoluteUri.Replace("read.cgi/", "read.cgi/c/"));
-                bool htmlFirst = address.BoardUri.Host.Equals("kako.5ch.io", StringComparison.OrdinalIgnoreCase);
                 // 集約サーバーでのHTML優先による、存在しないDATへのアクセスの削減
-                if (htmlFirst)
+                if (aggregate)
                     attempts.Add((htmlUri, true, true));
                 if (ThreadAddress.Is5chHost(address.BoardUri.Host))
                     attempts.Add((address.ArchiveDatUri, false, true));
                 attempts.Add((address.DatUri, false, false));
-                if (!htmlFirst)
+                if (!aggregate)
                     attempts.Add((htmlUri, true, true));
                 if (ThreadAddress.Is5chHost(address.BoardUri.Host))
                 {
@@ -125,11 +144,15 @@ namespace Nichan
                     error = UnavailableError;
                 lock (cache)
                 {
+                    // 同一スレの本文の共有と、取得失敗のURL単位の記録
+                    if (result == null && cache.TryGetValue(address.Identity, out var available) && DateTime.UtcNow < available.Expires)
+                        return available.Thread;
                     if (cache.Count >= 128)
                         cache.Remove(cache.Keys.First());
-                    cache[address.Identity] = (result, DateTime.UtcNow + (result == null ? TimeSpan.FromMinutes(5) : archived ? TimeSpan.FromDays(1) : TimeSpan.FromSeconds(30)), error);
+                    cache[result == null ? source : address.Identity] = (result, DateTime.UtcNow + (result == null ? TimeSpan.FromMinutes(5) : archived ? TimeSpan.FromDays(1) : TimeSpan.FromSeconds(30)), error);
                     // 今回の検索対象のエラー集約と、並列取得の成功による上書きの防止
-                    RecordError(error);
+                    if (reportErrors)
+                        RecordError(error);
                 }
                 return result;
             }

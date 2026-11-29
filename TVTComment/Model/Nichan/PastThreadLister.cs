@@ -26,9 +26,19 @@ namespace Nichan
         }
         public async IAsyncEnumerable<Thread> GetBetween(
             DateTimeOffset startTime, DateTimeOffset endTime, string[] keywords,
-            [EnumeratorCancellation] CancellationToken token
+            [EnumeratorCancellation] CancellationToken token, bool boardOnly = false
         )
         {
+            bool IncludeSource(Uri uri)
+            {
+                if (uri.Host != "kako.5ch.io")
+                    return true;
+                if (!boardOnly)
+                    repository.AggregateLookupStarted = true;
+                return !boardOnly;
+            }
+            if (!IncludeSource(board))
+                yield break;
             var start = startTime - backTime;
             var normalizedKeywords = keywords.Select(x => x.ToLowerInvariant().Normalize(NormalizationForm.FormKD)).ToArray();
             var loads = new Dictionary<string, Task<Thread>>();
@@ -38,7 +48,7 @@ namespace Nichan
             {
                 try
                 {
-                    return await repository.GetAsync(uri.AbsoluteUri, cancellation.Token).ConfigureAwait(false);
+                    return await repository.GetAsync(uri.AbsoluteUri, cancellation.Token, !boardOnly).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -48,6 +58,8 @@ namespace Nichan
             }
             void LoadCandidate(Thread candidate)
             {
+                if (!IncludeSource(candidate.Uri))
+                    return;
                 var identity = ThreadAddress.Parse(candidate.Uri.AbsoluteUri).Identity;
                 if (!seen.Add(identity))
                     return;
@@ -62,7 +74,8 @@ namespace Nichan
                 var candidates = new List<Thread>();
                 try
                 {
-                    candidates.AddRange(await retriever.GetThreadsCreatedAt(start, endTime, cancellation.Token, LoadCandidate).ConfigureAwait(false));
+                    candidates.AddRange(await retriever.GetThreadsCreatedAt(start, endTime, cancellation.Token, LoadCandidate,
+                        boardOnly ? null : repository.FailedIndexes, IncludeSource).ConfigureAwait(false));
                 }
                 catch (HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound)
                 { }
