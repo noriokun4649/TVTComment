@@ -41,6 +41,7 @@ namespace TVTComment.Model
         public ReadOnlyObservableCollection<ChatModRuleEntry> ChatModRules { get; }
 
         private const string ReplaceRegexExpressionDelimiter = "@@@@@";
+        private bool viewerSupportsAsciiArt;
 
         public ChatModule(
             TVTCommentSettings settings, IEnumerable<ChatService.IChatService> chatServices,
@@ -70,6 +71,7 @@ namespace TVTComment.Model
                 }
             }));
             collectServiceModule.NewChatProduced += CollectServiceModule_NewChatProduced;
+            ipc.MessageReceived += Ipc_MessageReceived;
 
             LoadSettings();
         }
@@ -121,14 +123,35 @@ namespace TVTComment.Model
                 if (!chat.Ng)
                 {
                     IPC.IPCMessage.ChatIPCMessage msg = new IPC.IPCMessage.ChatIPCMessage { Chat = chat };
+                    if (viewerSupportsAsciiArt && chat.SourceService?.Owner is ChatService.NichanChatService
+                        && chat.Text.Contains('\n'))
+                        msg.AsciiArt = chat.Text.Split('\n').Count(IsAsciiArtLine) >= 2;
                     await ipc.Send(msg);//スローされる可能性
                 }
             }
         }
 
+        private void Ipc_MessageReceived(IPC.IPCMessage.IIPCMessage message)
+        {
+            if (message is IPC.IPCMessage.CommandIPCMessage { CommandId: "SupportsAsciiArt" })
+                viewerSupportsAsciiArt = true;
+        }
+
+        private static bool IsAsciiArtLine(string line)
+        {
+            const string outlineCharacters = @"/\|_()[]{}+-^／＼｜＿￣（）∧∨";
+            if (!line.Any(c => outlineCharacters.Contains(c) || c is >= '\u2500' and <= '\u259f'))
+                return false;
+
+            int symbolCount = line.Count(c => char.IsPunctuation(c) || char.IsSymbol(c));
+            int nonWhitespaceCount = line.Count(c => !char.IsWhiteSpace(c));
+            return symbolCount * 2 >= nonWhitespaceCount;
+        }
+
         public void Dispose()
         {
             collectServiceModule.NewChatProduced -= CollectServiceModule_NewChatProduced;
+            ipc.MessageReceived -= Ipc_MessageReceived;
             SaveSettings();
             disposables.Dispose();
         }

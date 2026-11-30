@@ -16,6 +16,7 @@ namespace TVTComment
 		Position position=Position::Default;
 		Color color;
 		bool self;
+		bool asciiArt = false;
 		
 		Chat() = default;
 		Chat(const std::string &text, const Color &color, Position position=Position::Default,Size size=Size::Default,bool self=false);
