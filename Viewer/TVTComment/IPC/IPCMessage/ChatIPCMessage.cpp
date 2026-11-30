@@ -12,7 +12,7 @@ namespace TVTComment
 
 	std::vector<std::string> ChatIPCMessage::Encode() const
 	{
-		std::vector<std::string> ret(4);
+		std::vector<std::string> ret;
 		ret.push_back(this->Chat.text);
 		switch (this->Chat.position)
 		{
@@ -44,16 +44,20 @@ namespace TVTComment
 			ret.push_back("true");
 		else if (!this->Chat.self)
 			ret.push_back("false");
+		if (this->Chat.asciiArt)
+			ret.push_back("AsciiArt");
 
 		return ret;
 	}
 	
 	void ChatIPCMessage::Decode(const std::vector<std::string> &contents)
 	{
-		if (contents.size() != 5)
-			throw IPCMessageDecodeError("Chatのcontentsの数が4以外です");
+		const bool hasAsciiArtFlag = contents.size() == 6 && contents.back() == "AsciiArt";
+		if (contents.size() != 5 && !hasAsciiArtFlag)
+			throw IPCMessageDecodeError("Chatのcontentsが不正です");
 
 		this->Chat.text = contents[0];
+		this->Chat.asciiArt = hasAsciiArtFlag;
 
 		if (contents[1] == "Default")
 			this->Chat.position = Chat::Position::Default;

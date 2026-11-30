@@ -81,9 +81,7 @@ namespace Nichan
                 ThreadTitle = HttpUtility.HtmlDecode(reses[0][4].TrimEnd('\r'));
             }
 
-            using var sgmlReader = new SgmlReader() { DocType = "HTML", IgnoreDtd = true };
-            sgmlReader.WhitespaceHandling = WhitespaceHandling.All;
-            sgmlReader.CaseFolding = CaseFolding.ToLower;
+            using var sgmlReader = CreateHtmlReader();
 
             foreach (var row in reses)
             {
@@ -135,6 +133,16 @@ namespace Nichan
         private readonly Queue<Res> reses = new Queue<Res>();
         private int resNum;
         private bool isBeforeFirstLine;
+
+        // 外部DTDを読み込まずに扱う投稿本文の改行と空白
+        private static readonly SgmlDtd commentDtd = SgmlDtd.Parse(null, "HTML",
+            new StringReader("<!ELEMENT br - O EMPTY>\n<!ENTITY nbsp '\u00a0'>"), null, null);
+
+        internal static SgmlReader CreateHtmlReader() => new SgmlReader
+        {
+            DocType = "HTML", IgnoreDtd = true, Dtd = commentDtd,
+            WhitespaceHandling = WhitespaceHandling.All, CaseFolding = CaseFolding.ToLower
+        };
 
         private static readonly Regex reDate = new Regex(@"(\d{4})/(\d{1,2})/(\d{1,2})[^ ]* (\d{1,2}):(\d{2}):(\d{2})(?:\.(?<sec>\d+))?");
         internal static DateTime? GetDate(string str)

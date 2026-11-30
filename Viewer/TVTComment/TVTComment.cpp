@@ -134,7 +134,7 @@ namespace TVTComment
 			
 			commentWindow->AddChat(utf8_utf16_conv.from_bytes(chat.text).c_str(), chat.color.GetColorRef(),
 				(chat.position == Chat::Position::Default) ? CCommentWindow::CHAT_POS_DEFAULT : (chat.position == Chat::Position::Bottom) ? CCommentWindow::CHAT_POS_SHITA : CCommentWindow::CHAT_POS_UE,
-				(chat.size == Chat::Size::Small) ? CCommentWindow::CHAT_SIZE_SMALL : CCommentWindow::CHAT_SIZE_DEFAULT,chat.self);
+				(chat.size == Chat::Size::Small) ? CCommentWindow::CHAT_SIZE_SMALL : CCommentWindow::CHAT_SIZE_DEFAULT, chat.self, chat.asciiArt);
 			commentWindow->ScatterLatestChats(1000);
 		}
 		else if (auto message = dynamic_cast<const ChannelSelectIPCMessage *>(&msg))
@@ -240,6 +240,12 @@ namespace TVTComment
 				PostMessage(this->dialog, WM_USERINTERACTIONREQUEST, (WPARAM)UserInteractionRequestType::ConnectSucceed, 0);
 				this->isConnected = true;
 
+				if (commentWindow->IsAsciiArtFontEnabled())
+				{
+					CommandIPCMessage asciiArt;
+					asciiArt.CommandId = "SupportsAsciiArt";
+					sendMessage(asciiArt);
+				}
 				PostMessage(this->dialog, WM_ONCHANNELLISTCHANGE, 0, 0);
 				PostMessage(this->dialog, WM_ONCHANNELSELECTIONCHANGE, 0, 0);
 				

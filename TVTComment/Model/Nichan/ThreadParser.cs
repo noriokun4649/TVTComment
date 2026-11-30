@@ -1,10 +1,8 @@
-﻿using Sgml;
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Web;
-using System.Xml;
 using System.Xml.Linq;
 using System.Xml.XPath;
 
@@ -93,11 +91,14 @@ namespace Nichan
                 res.UserId = idx == -1 ? null : str[(idx + 3)..];
                 res.Date = GetDate(str);
                 res.Text = elem.XPathSelectElement(@"following-sibling::dd[1]");
-                XElement[] brs = res.Text.Elements("br").ToArray();
-                if (brs.Length >= 2)
+                // 旧形式の投稿区切りとして付く末尾の <br><br> だけの除去
+                var tail = res.Text.Nodes()
+                    .Where(node => node is not XText text || !string.IsNullOrWhiteSpace(text.Value))
+                    .TakeLast(2).ToArray();
+                if (tail.Length == 2 && tail.All(node => node is XElement element && element.Name == "br"))
                 {
-                    brs[^2].Remove();
-                    brs[^1].Remove();
+                    tail[0].NodesAfterSelf().Remove();
+                    tail[0].Remove();
                 }
                 ret.Res.Add(res);
             }
@@ -226,9 +227,8 @@ namespace Nichan
         /// <exception cref="ThreadParserException">解析エラーの場合</exception>
         public static Thread ParseFromStream(TextReader reader)
         {
-            using var sgmlReader = new SgmlReader { DocType = "HTML", IgnoreDtd = true, InputStream = reader };
-            sgmlReader.WhitespaceHandling = WhitespaceHandling.None;
-            sgmlReader.CaseFolding = CaseFolding.ToLower;
+            using var sgmlReader = DatParser.CreateHtmlReader();
+            sgmlReader.InputStream = reader;
             var doc = XDocument.Load(sgmlReader);
 
             try

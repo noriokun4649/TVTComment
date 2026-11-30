@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace TVTComment.Model.IPC.IPCMessage
 {
     class ChatIPCMessage : IIPCMessage
     {
         public Chat Chat { get; set; }
+        public bool AsciiArt { get; set; }
 
         public string MessageName => "Chat";
 
@@ -52,7 +54,7 @@ namespace TVTComment.Model.IPC.IPCMessage
             {
                 ret[4] = "false";
             }
-            return ret;
+            return AsciiArt ? ret.Append("AsciiArt") : ret;
         }
     }
 }
