@@ -54,11 +54,18 @@ namespace Nichan
                 client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", userAgent);
             }
         }
-        public async Task<Thread> GetAsync(string url, CancellationToken token, bool reportErrors = true)
+        /// <param name="mirrorListed">5chの一覧になく2ch.scの過去ログ倉庫だけで見つかったスレ。5chの過去ログ置き場の次に2ch.scを取得</param>
+        public async Task<Thread> GetAsync(string url, CancellationToken token, bool reportErrors = true, bool mirrorListed = false)
         {
             var address = ThreadAddress.Parse(url);
-            var source = address.ThreadUri.AbsoluteUri;
             bool aggregate = address.BoardUri.Host.Equals("kako.5ch.io", StringComparison.OrdinalIgnoreCase);
+            // 2ch.scの一覧だけのスレは5chのDATとHTMLもないことが多いため、過去ログ置き場の次に2ch.sc
+            bool mirrorFirst = mirrorListed && !aggregate && ThreadAddress.Is5chHost(address.BoardUri.Host);
+            // 短縮した取得順での失敗による、5chの通常の取得順の失敗記録の上書きの防止
+            var source = address.ThreadUri.AbsoluteUri + (mirrorFirst ? "#mirror" : "");
+            // 補助の一覧だけで見つかったスレの取得失敗は、検索結果のエラー表示の対象外
+            if (mirrorListed)
+                reportErrors = false;
             token.ThrowIfCancellationRequested();
             lock (cache)
                 if (cache.TryGetValue(address.Identity, out var available) && DateTime.UtcNow < available.Expires)
@@ -90,9 +97,12 @@ namespace Nichan
                     attempts.Add((htmlUri, true, true));
                 if (ThreadAddress.Is5chHost(address.BoardUri.Host))
                     attempts.Add((address.ArchiveDatUri, false, true));
-                attempts.Add((address.DatUri, false, false));
-                if (!aggregate)
-                    attempts.Add((htmlUri, true, true));
+                if (!mirrorFirst)
+                {
+                    attempts.Add((address.DatUri, false, false));
+                    if (!aggregate)
+                        attempts.Add((htmlUri, true, true));
+                }
                 if (ThreadAddress.Is5chHost(address.BoardUri.Host))
                 {
                     string server = address.BoardUri.Host.Split('.')[0];
@@ -134,7 +144,9 @@ namespace Nichan
                         error = null;
                         break;
                     }
-                    catch (Exception e) when (e is HttpRequestException || e is NichanException || e is IOException || e is System.Xml.XmlException)
+                    catch (Exception e) when (e is HttpRequestException || e is NichanException || e is IOException || e is System.Xml.XmlException
+                        // 2ch.scの応答の遅れによる、同じ検索の他のスレの取得の中断の防止
+                        || (e is OperationCanceledException && !token.IsCancellationRequested && MirrorArchiveIndex.IsMirrorHost(attempt.Uri.Host)))
                     {
                         error = "一部の過去ログを取得できませんでした。";
                     }

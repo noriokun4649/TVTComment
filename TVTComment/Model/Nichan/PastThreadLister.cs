@@ -31,6 +31,9 @@ namespace Nichan
         {
             bool IncludeSource(Uri uri)
             {
+                // 2ch.scの過去ログ倉庫は小さな一覧のため、集約サイトのような板のみの先行検索はしない
+                if (MirrorArchiveIndex.IsMirrorHost(uri.Host))
+                    return !boardOnly;
                 if (uri.Host != "kako.5ch.io")
                     return true;
                 if (!boardOnly)
@@ -44,11 +47,11 @@ namespace Nichan
             var loads = new Dictionary<string, Task<Thread>>();
             var seen = new HashSet<string>();
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
-            async Task<Thread> LoadThreadAsync(Uri uri)
+            async Task<Thread> LoadThreadAsync(Thread candidate)
             {
                 try
                 {
-                    return await repository.GetAsync(uri.AbsoluteUri, cancellation.Token, !boardOnly).ConfigureAwait(false);
+                    return await repository.GetAsync(candidate.Uri.AbsoluteUri, cancellation.Token, !boardOnly, candidate.FromMirrorIndex).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -65,7 +68,13 @@ namespace Nichan
                     return;
                 var title = (candidate.Title ?? "").ToLowerInvariant().Normalize(NormalizationForm.FormKD);
                 if (normalizedKeywords.Length == 0 || normalizedKeywords.Any(title.Contains))
-                    loads.Add(identity, LoadThreadAsync(candidate.Uri));
+                    loads.Add(identity, LoadThreadAsync(candidate));
+            }
+            // 2ch.scの一覧だけのスレは、現行スレとの照合後の取得。現行スレならdatを含む5chの通常の取得順
+            void LoadListedCandidate(Thread candidate)
+            {
+                if (!candidate.FromMirrorIndex)
+                    LoadCandidate(candidate);
             }
             // 一覧検索中の本文取得と、現行スレッド一覧の並行取得
             var activeTask = UpdateActiveThreadsAsync(cancellation.Token);
@@ -74,14 +83,15 @@ namespace Nichan
                 var candidates = new List<Thread>();
                 try
                 {
-                    candidates.AddRange(await retriever.GetThreadsCreatedAt(start, endTime, cancellation.Token, LoadCandidate,
+                    candidates.AddRange(await retriever.GetThreadsCreatedAt(start, endTime, cancellation.Token, LoadListedCandidate,
                         boardOnly ? null : repository.FailedIndexes, IncludeSource).ConfigureAwait(false));
                 }
                 catch (HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound)
                 { }
                 await activeTask.ConfigureAwait(false);
                 candidates.AddRange(activeThreads.Where(t => long.TryParse(t.Name, out var id) && start.ToUnixTimeSeconds() <= id && id <= endTime.ToUnixTimeSeconds()));
-                var matching = candidates.DistinctBy(t => ThreadAddress.Parse(t.Uri.AbsoluteUri).Identity).ToArray();
+                // 同じスレが現行スレにもある場合、2ch.scの一覧より5chの現行スレを優先
+                var matching = candidates.OrderBy(t => t.FromMirrorIndex).DistinctBy(t => ThreadAddress.Parse(t.Uri.AbsoluteUri).Identity).ToArray();
                 foreach (var candidate in matching)
                     LoadCandidate(candidate);
                 await Task.WhenAll(loads.Values).ConfigureAwait(false);

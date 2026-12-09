@@ -26,6 +26,10 @@ namespace Nichan
         public string Title { get; set; }
         public int ResCount { get; set; }
         public List<Res> Res { get; set; } = new List<Res>();
+        /// <summary>
+        /// 5chの一覧になく、2ch.scの過去ログ倉庫の一覧だけで見つかったスレ
+        /// </summary>
+        internal bool FromMirrorIndex { get; set; }
     }
     public class Board
     {
