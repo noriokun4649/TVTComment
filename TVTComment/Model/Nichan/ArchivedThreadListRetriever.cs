@@ -26,6 +26,7 @@ namespace Nichan
         public bool IsPrepared => root != null;
         private readonly Uri board;
         private readonly HttpClient client;
+        private readonly MirrorArchiveIndex mirror;
         private Page root;
         private readonly Dictionary<string, (Page Page, DateTime Expires)> cache = new Dictionary<string, (Page, DateTime)>();
         internal sealed class Page
@@ -47,6 +48,7 @@ namespace Nichan
         {
             this.board = ThreadAddress.NormalizeBoard(board);
             this.client = client ?? sharedClient;
+            mirror = new MirrorArchiveIndex(this.board, this.client);
         }
 
         private static readonly HttpClient sharedClient = BoardClient.CreateHttpClient(decompress: true);
@@ -291,7 +293,17 @@ namespace Nichan
                     uri = PageBefore(uri, before);
                 }
             }
-            root = await ReadIndex(new Uri(board, "kako/")).ConfigureAwait(false);
+            // 5chの一覧と並行した、2ch.scの過去ログ倉庫の取得
+            var mirrorTask = includeIndex?.Invoke(mirror.IndexUri) != false ? mirror.GetThreadsAsync(start, end, token) : null;
+            try
+            {
+                root = await ReadIndex(new Uri(board, "kako/")).ConfigureAwait(false);
+            }
+            // 5chの一覧がない板での、2ch.scの過去ログ倉庫だけによる検索
+            catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.NotFound && mirrorTask != null)
+            {
+                root = null;
+            }
             var found = new List<Thread>();
             void AddThreadsInRange(Page page, long last)
             {
@@ -356,6 +368,18 @@ namespace Nichan
                 long pageEnd = !wideSearch && minuteEnd < DateTimeOffset.UtcNow.ToUnixTimeSeconds() ? minuteEnd : end;
                 foreach (var (firstPage, before) in dateForm.GetFirstPages(startTime, endTime, pageEnd))
                     await ReadDailyPagesAsync(firstPage, before).ConfigureAwait(false);
+            }
+            // 5chの一覧が更新されていない期間の、2ch.scの過去ログ倉庫による補完。5chの一覧にあるスレは5ch側を優先
+            if (mirrorTask != null)
+            {
+                var known = found.Select(t => ThreadAddress.Parse(t.Uri.AbsoluteUri).Identity).ToHashSet();
+                foreach (var thread in await mirrorTask.ConfigureAwait(false))
+                {
+                    if (!known.Add(ThreadAddress.Parse(thread.Uri.AbsoluteUri).Identity))
+                        continue;
+                    found.Add(thread);
+                    onFound?.Invoke(thread);
+                }
             }
             return found.DistinctBy(t => ThreadAddress.Parse(t.Uri.AbsoluteUri).Identity).ToArray();
         }
